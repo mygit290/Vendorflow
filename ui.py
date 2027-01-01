@@ -23,6 +23,19 @@ CSS = """
 .vf-table small {display: block; font-weight: 400}
 .vf-item {border-left: 4px solid; padding: .15rem 0 .15rem .9rem; margin: .6rem 0}
 .vf-item b {display: block}
+.vf-stages {display: grid; grid-template-columns: 1.5fr 1fr 1fr 1fr; gap: 0; margin: .5rem 0 1rem;
+  border: 1px solid #D5D9E3; border-radius: 4px}
+.vf-stage {padding: .7rem .9rem; border-left: 1px solid #D5D9E3; border-top: 4px solid #D5D9E3}
+.vf-stage:first-child {border-left: 0}
+.vf-stage.done {border-top-color: #1F7A4D}
+.vf-stage.running {border-top-color: #4B3B8F; background: #F3F4F8}
+.vf-stage.waiting {color: #6A7385}
+.vf-stage b {display: block}
+.vf-stage span {display: block; font-size: .88rem}
+.vf-label {font-weight: 700; white-space: nowrap}
+.vf-table.compact td {min-width: 0; overflow-wrap: normal}
+.vf-table.compact td:first-child {white-space: nowrap}
+@media (max-width: 760px) {.vf-stages {grid-template-columns: 1fr 1fr}}
 </style>
 """
 
@@ -91,3 +104,30 @@ def all_checks(results, resolutions):
                  f"<td>{escape(message)}</td></tr>")
     html('<div class="vf-scroll"><table class="vf-table"><thead><tr><th>Rule</th><th>Result</th>'
          f"<th>Detail</th></tr></thead><tbody>{body}</tbody></table></div>")
+
+
+def stages(place, rows):
+    """The live run. rows is a list of (name, state, lines); state is done, running or waiting."""
+    marks = {"done": "✓ ", "running": "", "waiting": ""}
+    words = {"done": "", "running": "In progress", "waiting": "Waiting"}
+    body = ""
+    for name, state, lines in rows:
+        detail = "".join(f"<span>{escape(line)}</span>" for line in lines or [words[state]])
+        body += f'<div class="vf-stage {state}"><b>{marks[state]}{escape(name)}</b>{detail}</div>'
+    place.html(f'<div class="vf-stages">{body}</div>')
+
+
+def table(columns, rows, status_column=None):
+    """A plain table. Values in status_column are coloured like the status stamp."""
+    head = "".join(f"<th>{escape(c)}</th>" for c in columns)
+    body = ""
+    for row in rows:
+        cells = ""
+        for column, value in zip(columns, row):
+            text = escape(str(value))
+            if column == status_column:
+                text = f'<span class="vf-label" style="color:{COLOURS[value]}">{text}</span>'
+            cells += f"<td>{text}</td>"
+        body += f"<tr>{cells}</tr>"
+    html(f'<div class="vf-scroll"><table class="vf-table compact"><thead><tr>{head}</tr></thead>'
+         f"<tbody>{body}</tbody></table></div>")
