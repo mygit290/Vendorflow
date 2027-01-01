@@ -17,8 +17,10 @@ from checks import DOCUMENTS, LABEL_READERS
 
 URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]  # the second is used if the first fails
-TIMEOUT_SECONDS = 40
-QUOTA_WAITS = [15, 30]  # seconds to wait when the free limit is reached
+TIMEOUT_SECONDS = 12  # a normal answer takes 1 to 3 seconds
+RETRY_WAITS = [5, 30]  # seconds to wait if Gemini is busy or the free limit is reached
+RETRY_UNTIL = 60  # don't start another wait that would pass this many seconds
+TEMPORARY = ("error 429", "error 500", "error 503", "Timeout", "ConnectionError")
 
 DOCUMENT_TYPES = ["Permanent Account Number (PAN)", "GST Registration Certificate",
                   "Certificate of Incorporation", "Bank letter or cancelled cheque",
@@ -103,12 +105,14 @@ def ask_gemini(key, pdf_bytes):
 
 
 def ask_gemini_patiently(key, pdf_bytes):
-    """Like ask_gemini, but waits and tries again if the free limit was reached."""
-    for wait in [*QUOTA_WAITS, None]:
+    """Like ask_gemini, but waits and tries again after a temporary problem."""
+    start = time.time()
+    for wait in [*RETRY_WAITS, None]:
         try:
             return ask_gemini(key, pdf_bytes)
         except AIError as e:
-            if wait is None or "error 429" not in str(e):
+            temporary = any(t in str(e) for t in TEMPORARY)
+            if wait is None or not temporary or time.time() - start + wait > RETRY_UNTIL:
                 raise
             time.sleep(wait)
 
