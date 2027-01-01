@@ -23,7 +23,15 @@ create table if not exists events (
 );
 alter table cases add column if not exists resolutions text not null default '{}';
 alter table cases add column if not exists versions text not null default '[]';
+create table if not exists files (
+  id bigint generated always as identity primary key,
+  case_id bigint not null references cases(id),
+  version int not null,
+  slot text not null,
+  data text not null
+);
 -- Block the public key. The app uses the secret key, on the server only.
 alter table cases enable row level security;
 alter table events enable row level security;
-grant select, insert, update, delete on cases, events to service_role;
+alter table files enable row level security;
+grant select, insert, update, delete on cases, events, files to service_role;

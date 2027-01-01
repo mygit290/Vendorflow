@@ -2,6 +2,7 @@
 import re
 from html import escape
 
+import pymupdf
 import streamlit as st
 
 from checks import DOCUMENTS, REJECTED, REVIEWER, VENDOR, normalise_name, open_items
@@ -104,7 +105,10 @@ def all_checks(results, resolutions):
         outcome = "Passed" if passed else "Failed"
         if rule in resolutions:
             r = resolutions[rule]
-            outcome, message = "Resolved", f"{message}. {r['by']} verified: {r['note']}"
+            if r.get("ask_vendor"):
+                outcome, message = "With vendor", f"{message}. {r['by']} asked the vendor to fix it"
+            else:
+                outcome, message = "Accepted", f"{message}. {r['by']} verified: {r['note']}"
         number, name = rule.split(". ", 1)
         css = ' class="bad"' if outcome == "Failed" else ""
         body += (f"<tr><td>{number}. {escape(name)}</td><td{css}>{outcome}</td>"
@@ -142,8 +146,8 @@ def table(columns, rows, status_column=None):
 
 def extracted(docs):
     """What was read from each document, and what read it."""
-    for slot, (label, _, _) in DOCUMENTS.items():
-        fields = docs[slot]
+    for slot, fields in docs.items():
+        label = DOCUMENTS[slot][0]
         st.markdown(f"**{label}**")
         st.caption(f"Read by: {fields.get('read_by', 'not recorded')}")
         if fields.get("ai_problem"):
@@ -159,3 +163,13 @@ names = {"pan": "PAN", "gstin": "GSTIN", "cin": "CIN", "ifsc": "IFSC"}
 def plain(text):
     """Escape Markdown, so text from a form or PDF can't add links or images."""
     return re.sub(r"([\\\\`*_{}\[\]()#+!|<>~$:])", r"\\\1", str(text))
+
+
+def pages(data):
+    """Show the first pages of a PDF as pictures."""
+    try:
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
+            for page in list(doc)[:3]:
+                st.image(page.get_pixmap(dpi=110).tobytes("png"), width="stretch")
+    except Exception:
+        st.warning("This file can't be shown. It may be damaged or password-protected.")

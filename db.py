@@ -1,5 +1,7 @@
 """Saves cases and their history. Uses Supabase if its secrets are set, otherwise SQLite."""
+import base64
 import json
+import logging
 import sqlite3
 from datetime import datetime, timezone
 
@@ -29,6 +31,8 @@ def _sqlite():
     con.execute("""create table if not exists cases (id integer primary key, created_at, submitted_by,
         legal_name, pan, gstin, account_number, status, reason, form, docs, results,
         resolutions, versions)""")
+    con.execute("""create table if not exists files (id integer primary key, case_id, version, slot,
+        data)""")
     con.execute("""create table if not exists events (id integer primary key, case_id, at, actor,
         action, detail)""")
     return con
@@ -90,30 +94,63 @@ def _row(form, docs, results, status, reason, resolutions, versions):
             "resolutions": json.dumps(resolutions), "versions": json.dumps(versions)}
 
 
-def _version(number, by, form, docs, results, status, reason):
+def _version(number, by, form, docs, results, status, reason, demo=None):
     return {"version": number, "at": datetime.now(timezone.utc).isoformat(), "by": by, "form": form,
-            "docs": docs, "results": results, "status": status, "reason": reason}
+            "docs": docs, "results": results, "status": status, "reason": reason, "demo": demo}
 
 
-def create_case(by, form, docs, results, status, reason):
-    versions = [_version(1, by, form, docs, results, status, reason)]
+def create_case(by, form, docs, results, status, reason, files, demo=None):
+    """demo is the id of a demo run, or None for a real submission."""
+    versions = [_version(1, by, form, docs, results, status, reason, demo)]
     case_id = _insert("cases", {"created_at": versions[0]["at"], "submitted_by": by,
                                 **_row(form, docs, results, status, reason, {}, versions)})
     add_event(case_id, by, "Submitted version 1", f"{status}. {reason}")
+    _save_files(case_id, 1, files)
     return case_id
 
 
-def add_version(case, by, form, docs, results, status, reason):
+def add_version(case, by, form, docs, results, status, reason, files):
     """Save a resubmission. Earlier versions stay; earlier resolutions no longer apply."""
     number = len(case["versions"]) + 1
-    versions = case["versions"] + [_version(number, by, form, docs, results, status, reason)]
+    demo = case["versions"][0].get("demo")
+    versions = case["versions"] + [_version(number, by, form, docs, results, status, reason, demo)]
     _update(case["id"], _row(form, docs, results, status, reason, {}, versions))
     add_event(case["id"], by, f"Submitted version {number}", f"{status}. {reason}")
+    _save_files(case["id"], number, files)
 
 
-def set_decision(case_id, status, reason, results, resolutions):
-    _update(case_id, {"status": status, "reason": reason, "results": json.dumps(results),
-                      "resolutions": json.dumps(resolutions)})
+def save_case(case, status, reason):
+    """Save a review action: the case's current docs, results, resolutions and versions."""
+    _update(case["id"], _row(case["form"], case["docs"], case["results"], status, reason,
+                             case["resolutions"], case["versions"]))
+
+
+def _save_files(case_id, version, files):
+    """Keep the PDFs so a reviewer can open them. A failure here must not lose the case."""
+    try:
+        for slot, data in files.items():
+            if data:
+                _insert("files", {"case_id": case_id, "version": version, "slot": slot,
+                                  "data": base64.b64encode(data).decode()})
+    except Exception:
+        logging.exception("Files not stored. Has schema.sql been run?")
+
+
+def list_files(case_id):
+    """Return the stored files for a case, without their contents."""
+    try:
+        client = _supabase()
+        if client:
+            return (client.table("files").select("id,version,slot").eq("case_id", case_id)
+                    .order("id").execute().data)
+        return [{k: f[k] for k in ("id", "version", "slot")} for f in _select("files", "case_id", case_id)]
+    except Exception:
+        logging.exception("Could not list files")
+        return []
+
+
+def get_file(file_id):
+    return base64.b64decode(_select("files", "id", file_id)[0]["data"])
 
 
 def list_cases():
@@ -129,14 +166,16 @@ def list_events(case_id):
 
 
 def reset():
-    """Delete every case. For demos only."""
+    """Delete every case, its history and its files."""
     client = _supabase()
     if client:
+        client.table("files").delete().gt("id", 0).execute()
         client.table("events").delete().gt("id", 0).execute()
         client.table("cases").delete().gt("id", 0).execute()
         return
     con = _sqlite()
     with con:
+        con.execute("delete from files")
         con.execute("delete from events")
         con.execute("delete from cases")
     con.close()

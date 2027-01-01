@@ -1,5 +1,6 @@
 import logging
 import re
+import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
@@ -8,15 +9,19 @@ import streamlit as st
 import db
 import ui
 from checks import (DOCUMENTS, EXISTING_VENDORS, FORM_FIELDS, REJECTED, REVIEWER, VENDOR,
-                    check_duplicates, clean_id, open_items, overall_status, run_checks, vendor_message)
-from extractor import read_documents
-from scenarios import SCENARIOS, load_files
+                    can_accept, check_duplicates, clean_id, count_checks, open_items, overall_status,
+                    rule_number, run_checks, vendor_message, vendor_wording)
+from extractor import IDENTIFIERS, read_documents
+from scenarios import SCENARIOS, bank_letter, load_files
 
-BAD_CALLBACK = "URGENT: bank details did not match on the callback."
 HINTS = {"legal_name": "As registered, such as Name Private Limited", "pan": "10 characters",
          "gstin": "15 characters", "account_number": "Bank account number",
          "ifsc": "11 characters", "email": "name@company.com"}
 FINAL = ("Approved", REJECTED)
+# Demo sign-in. A real version would use company logins.
+REQUESTER, CHECKER, FINANCE = "Requester", "Reviewer", "Finance approver"
+USERS = {"Priya Nair": REQUESTER, "Arjun Rao": CHECKER, "Meera Shah": FINANCE}
+REJECT_REASONS = ["Fraud concern", "Duplicate", "Wrong or missing documents", "Other"]
 
 
 # ---------- Helpers ----------
@@ -36,31 +41,47 @@ def clean_form(form):
     return {k: clean_id(v) if k in ids else v for k, v in form.items()}
 
 
-def form_error(by, form):
+def form_error(form):
     """Return why this submission can't be checked yet, or None."""
-    if not by:
-        return "Enter your name in 'Submitted by'."
     if not form["legal_name"]:
         return "Enter the vendor's legal name."
     if form["email"] and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", form["email"]):
         return "Enter a valid contact email, such as name@company.com."
+    if form["account_number"] and not re.fullmatch(r"[0-9]{9,18}", form["account_number"]):
+        return "An account number has 9 to 18 digits."
     return None
 
 
-def same_person(name):
-    return " ".join(name.split()).lower()
+def note_error(note):
+    """A note is evidence, so a dot or 'ok' is not enough."""
+    if len(note) < 15 or len(re.findall(r"[A-Za-z]", note)) < 10:
+        return "Write a real note of at least 15 characters, saying what you checked."
+    return None
 
 
-def approved_vendors():
-    return EXISTING_VENDORS + [
-        {"ref": case_name(c["id"]), "legal_name": c["legal_name"], "pan": c["pan"],
-         "gstin": c["gstin"], "account_number": c["account_number"]}
-        for c in db.list_cases() if c["status"] == "Approved"]
+def vendor_row(c):
+    rejection = c["versions"][-1].get("rejection") or {}
+    duplicate = any(r[0].startswith("10.") and not r[1] for r in c["results"])
+    return {"ref": case_name(c["id"]), "legal_name": c["legal_name"], "pan": c["pan"],
+            "gstin": c["gstin"], "account_number": c["account_number"] or "",
+            "category": rejection.get("category") or ("Duplicate" if duplicate else "Other"),
+            "why": c["reason"]}
 
 
-def all_checks(form, docs):
-    results = run_checks(form, docs) + check_duplicates(form, approved_vendors())
-    return sorted(results, key=lambda r: int(r[0].split(".")[0]))
+def all_checks(form, docs, demo, case=None):
+    """Run every rule. Demo cases are only compared with cases from the same demo run."""
+    others = [c for c in db.list_cases() if c["versions"][0].get("demo") == demo
+              and not (case and c["id"] == case["id"])]
+
+    def rows(wanted):
+        return [vendor_row(c) for c in others if wanted(c["status"])]
+
+    failed = [v["form"] for v in (case["versions"] if case else [])
+              if any(call["outcome"] == "Details do not match" for call in v.get("callbacks", []))]
+    results = run_checks(form, docs) + check_duplicates(
+        form, EXISTING_VENDORS + rows(lambda x: x == "Approved"), rows(lambda x: x == REJECTED),
+        rows(lambda x: x not in FINAL), failed)
+    return sorted(results, key=lambda r: rule_number(r[0]))
 
 
 def case_name(case_id):
@@ -81,9 +102,9 @@ def show_case(form, docs, results, resolutions):
         ui.extracted(docs)
 
 
-def show_message(case_id, legal_name, status, results):
+def show_message(case_id, form, status, results, resolutions):
     with st.expander("Draft message to vendor (not sent)", expanded=status == VENDOR):
-        st.code(vendor_message(case_name(case_id), legal_name, status, results),
+        st.code(vendor_message(case_name(case_id), form, status, results, resolutions),
                 language=None, wrap_lines=True)
 
 
@@ -98,7 +119,7 @@ def open_case(case_id):
     go_to("Cases")
 
 
-def process(submitted_by, form, files):
+def process(submitted_by, form, files, demo=None):
     """Run one submission from PDFs to saved case, showing each stage."""
     names = ["Read documents", "Compare", "Decide status", "Save case"]
     lines = [[], [], [], []]
@@ -116,26 +137,30 @@ def process(submitted_by, form, files):
     show(0)
     docs = read_documents(files, gemini_key(), on_done)
     show(1)
-    results = all_checks(form, docs)
-    lines[1].append(f"{sum(r[1] for r in results)} of {len(results)} checks passed")
+    results = all_checks(form, docs, demo)
+    lines[1].append(count_checks(results))
     show(2)
     status, reason = overall_status(results)
     lines[2].append(status)
     show(3)
-    case_id = db.create_case(submitted_by, form, docs, results, status, reason)
+    case_id = db.create_case(submitted_by, form, docs, results, status, reason, files, demo)
     lines[3].append(f"Saved as {case_name(case_id)}")
     show(4)
 
     st.subheader(f"{case_name(case_id)}: {ui.plain(form['legal_name'])}", anchor=False)
     ui.status(status, reason)
     others = [case_name(c["id"]) for c in db.list_cases() if c["id"] != case_id
-              and form["gstin"] and c["gstin"] == form["gstin"] and c["status"] not in FINAL]
+              and form["gstin"] and c["gstin"] == form["gstin"] and c["status"] not in FINAL
+              and c["versions"][0].get("demo") == demo]
     if others and status not in FINAL:
         st.info(f"This vendor also has an open case: {', '.join(others)}. Only one can be approved.")
+    if demo and status == REJECTED:
+        st.info("You already approved this demo vendor, so this one is a duplicate. To run it from "
+                "the start, use Demo tools, then Start a fresh demo.")
     st.button("Open case", on_click=open_case, args=(case_id,), type="primary")
     ui.action_items(results, {}, closed=status in FINAL)
     show_case(form, docs, results, {})
-    show_message(case_id, form["legal_name"], status, results)
+    show_message(case_id, form, status, results, {})
 
 
 def new_vendor_page():
@@ -150,7 +175,7 @@ def new_vendor_page():
                     chosen = scenario
     with own:
         with st.form("submission", enter_to_submit=False):
-            submitted_by = st.text_input("Submitted by (your name)", key="submitted_by").strip()
+            st.caption(f"Submitting as {user()}. Use sample data only, because this app is public.")
             columns = st.columns(2)
             form = {}
             for i, (key, label) in enumerate(FORM_FIELDS.items()):
@@ -167,138 +192,269 @@ def new_vendor_page():
         except FileNotFoundError as e:
             st.error(f"{e} is missing. Add the samples folder to the GitHub repo.")
             return
-        process("Priya Nair", chosen["form"], data)
+        process("Priya Nair", chosen["form"], data, st.session_state.demo_run)
     elif submitted:
         form = clean_form(form)
-        error = form_error(submitted_by, form)
+        error = role_error(REQUESTER) or form_error(form)
         if error:
             st.error(error)
         else:
-            process(submitted_by, form, {s: f.getvalue() if f else None for s, f in files.items()})
+            process(user(), form, {s: f.getvalue() if f else None for s, f in files.items()})
 
 
 # ---------- Cases page ----------
 
-def reviewer_error(case, reviewer):
-    """Return why this person cannot act on this case, or None."""
-    submitters = {same_person(v["by"]) for v in case["versions"]}
-    if same_person(reviewer) in submitters:
-        return "Someone who submitted this vendor's details cannot review it."
+def user():
+    return st.session_state.user
+
+
+def sign_in(name):
+    st.session_state.user = name
+
+
+def role_error(*roles):
+    if USERS[user()] not in roles:
+        names = " or ".join(n for n, role in USERS.items() if role in roles)
+        return f"Only {names} can do this. Change who is signed in from the sidebar."
+    return None
+
+
+def action_error(case, *roles):
+    """Return why the signed-in person cannot act on this case, or None. Called before every save."""
+    if role_error(*roles):
+        return role_error(*roles)
+    if REQUESTER not in roles and user() in {v["by"] for v in case["versions"]}:
+        return "You submitted this vendor's details, so you cannot review it."
     latest = db.get_case(case["id"])
     if any(latest[k] != case[k] for k in ("status", "reason", "versions", "resolutions")):
         return "This case has changed. Refresh the page."
     return None
 
 
-def resolve_form(case, items):
-    with st.expander("Resolve a flagged item"), st.form("resolve", enter_to_submit=False):
-        rule = st.selectbox("Item", [r[0] for r in items])
-        reviewer = st.text_input("Reviewer name").strip()
-        note = st.text_input("What did you verify?").strip()
-        saved = st.form_submit_button("Mark as resolved")
+def form_key(case, name):
+    """Different for every case and state, so answers never carry over to another case."""
+    calls = len(case["versions"][-1].get("callbacks", []))
+    return f"{name}_{case['id']}_{len(case['versions'])}_{calls}_{len(case['resolutions'])}"
+
+
+def recheck(case):
+    """Run every rule again with today's date. A decision stands only if its item is unchanged."""
+    old = {r[0]: r[3] for r in case["results"]}
+    case["results"] = all_checks(case["form"], case["docs"], case["versions"][0].get("demo"), case)
+    new = {r[0]: r[3] for r in case["results"]}
+    case["resolutions"] = {rule: d for rule, d in case["resolutions"].items()
+                           if new.get(rule) == old.get(rule)}
+
+
+def typed_documents_form(case):
+    """For files that neither the AI nor the backup reader could read."""
+    unread = [s for s in DOCUMENTS if case["docs"][s].get("needs_person")]
+    stored = {f["slot"]: f["id"] for f in db.list_files(case["id"])}
+    st.subheader("Read these documents yourself", anchor=False)
+    readable = [s for s in unread if s in stored]
+    if len(readable) < len(unread):
+        st.warning("Some files were not stored. Ask for them again and resubmit the case.")
+    if not readable:
+        return
+    if st.button("Read again with AI", key=form_key(case, "again")):
+        error = action_error(case, CHECKER)
+        if error:
+            st.error(error)
+            return
+        with st.spinner("Reading the documents"):
+            new = read_documents({s: db.get_file(stored[s]) for s in readable}, gemini_key())
+        if all(d.get("needs_person") for d in new.values()):
+            st.error("The AI is still unavailable. Type in the values below.")
+            return
+        save_documents(case, new, "Read again with AI")
+    slot = readable[0]
+    label, expected, required = DOCUMENTS[slot]
+    left, right = st.columns(2)
+    with left:
+        ui.pages(db.get_file(stored[slot]))
+    with right, st.form(form_key(case, f"typed_{slot}_{len(unread)}"), enter_to_submit=False):
+        st.write(f"Type what the **{label}** says, exactly as printed.")
+        typed = {f: st.text_input(ui.names.get(f, f.replace("_", " ").capitalize())).strip()
+                 for f in required}
+        wrong = st.checkbox("This is not the right document")
+        saved = st.form_submit_button("Save values", type="primary")
     if not saved:
         return
-    error = reviewer_error(case, reviewer) if reviewer and note else "Fill in both fields."
+    error = action_error(case, CHECKER)
+    if not error and not wrong and not all(typed.values()):
+        error = "Fill in every field."
     if error:
         st.error(error)
         return
-    resolutions = {**case["resolutions"], rule: {"by": reviewer, "note": note}}
-    status, reason = overall_status(case["results"], resolutions)
-    db.add_event(case["id"], reviewer, f"Resolved: {rule}", note)
-    db.set_decision(case["id"], status, reason, case["results"], resolutions)
+    fields = {f: clean_id(v) if f in IDENTIFIERS else v for f, v in typed.items()}
+    fields = {"document_type": "Other document" if wrong else expected.capitalize(), **fields,
+              "read_by": f"Person: {user()}"}
+    save_documents(case, {slot: fields}, f"Read by hand: {label}")
+
+
+def save_documents(case, new, action):
+    case["docs"] = {**case["docs"], **new}
+    case["versions"][-1]["docs"] = case["docs"]
+    recheck(case)
+    status, reason = overall_status(case["results"], case["resolutions"])
+    db.save_case(case, status, reason)
+    db.add_event(case["id"], user(), action, status)
+    st.rerun()
+
+
+def resolve_form(case, items):
+    accept, ask = "Accept it, with a reason", "Ask the vendor to fix it"
+    with (st.expander("Decide on a flagged item"),
+          st.form(form_key(case, "resolve"), enter_to_submit=False)):
+        rule = st.selectbox("Item", [r[0] for r in items], format_func=lambda x: x.split(". ", 1)[1])
+        choice = st.radio("Decision", [accept, ask], index=None, horizontal=True)
+        note = st.text_input("What did you check?").strip()
+        saved = st.form_submit_button("Save decision")
+    if not saved:
+        return
+    item = next(r for r in items if r[0] == rule)
+    error = action_error(case, CHECKER) or note_error(note)
+    if not error and not choice:
+        error = "Choose a decision."
+    if not error and choice == accept and not can_accept(item):
+        error = ("A note can't clear this one. Ask the vendor to fix it, resubmit with the right "
+                 "details, or reject the vendor.")
+    if not error and choice == ask and not vendor_wording(item):
+        error = "This is an internal finding, so the vendor can't be asked about it."
+    if error:
+        st.error(error)
+        return
+    case["resolutions"][rule] = {"by": user(), "note": note, "ask_vendor": choice == ask}
+    status, reason = overall_status(case["results"], case["resolutions"])
+    db.save_case(case, status, reason)
+    action = "Asked vendor to fix" if choice == ask else "Accepted"
+    db.add_event(case["id"], user(), f"{action}: {rule.split('. ', 1)[1]}", note)
     st.rerun()
 
 
 def callback_form(case):
-    """Final gate: a person confirms the bank details by phone."""
+    """Final gate: Finance confirms the bank details by phone."""
     st.subheader("Bank callback", anchor=False)
-    if case["reason"] == BAD_CALLBACK:
-        st.warning("The bank details failed the callback. Resubmit the case with corrected details, "
-                   "or reject the vendor.")
-        return
     st.write(f"Confirm account ending **{case['account_number'][-4:]}** with "
              f"**{ui.plain(case['legal_name'])}**. Use a number you found independently, "
              "never one from this submission.")
-    with st.form("callback", enter_to_submit=False):
-        left, right = st.columns(2)
-        reviewer = left.text_input("Reviewer name").strip()
-        source = right.text_input("Where did you get the phone number?").strip()
+    with st.form(form_key(case, "callback"), enter_to_submit=False):
+        source = st.text_input("Where did you get the phone number?").strip()
         outcome = st.radio("Outcome", ["Details confirmed", "Could not reach", "Details do not match"],
                            index=None, horizontal=True)
         saved = st.form_submit_button("Record callback", type="primary")
     if not saved:
         return
-    complete = reviewer and source and outcome
-    error = reviewer_error(case, reviewer) if complete else "Fill in all three fields."
+    error = action_error(case, FINANCE)
+    if not error and (len(re.findall(r"[A-Za-z]", source)) < 5 or not outcome):
+        error = "Say where the number came from and choose an outcome."
     if error:
         st.error(error)
         return
-
-    results, resolutions = case["results"], case["resolutions"]
-    if outcome == "Details confirmed":
-        # Another vendor may have been approved since submission, so check duplicates again.
-        old = {r[0]: r[3] for r in results}
-        fresh = {r[0]: list(r) for r in check_duplicates(case["form"], approved_vendors())}
-        results = [fresh.get(r[0], r) for r in results]
-        resolutions = {rule: r for rule, r in resolutions.items()
-                       if rule not in fresh or fresh[rule][3] == old[rule]}
-        status, reason = overall_status(results, resolutions, callback_confirmed=True)
-    elif outcome == "Could not reach":
-        status, reason = REVIEWER, "The bank callback was not answered. Try again."
-    else:
-        status, reason = REVIEWER, BAD_CALLBACK
-    db.add_event(case["id"], reviewer, f"Callback: {outcome}", f"Number from: {source}. {status}")
-    db.set_decision(case["id"], status, reason, results, resolutions)
+    case["versions"][-1].setdefault("callbacks", []).append(
+        {"outcome": outcome, "by": user(), "source": source})
+    recheck(case)  # things may have changed since the vendor was submitted
+    status, reason = overall_status(case["results"], case["resolutions"],
+                                    callback_confirmed=outcome == "Details confirmed")
+    if outcome == "Could not reach" and not open_items(case["results"], case["resolutions"]):
+        reason = "The bank callback was not answered. Try again."
+    db.save_case(case, status, reason)
+    db.add_event(case["id"], user(), f"Callback: {outcome}", f"Number from: {source}. {status}")
     st.rerun()
 
 
 def reject_form(case):
-    with st.expander("Reject this vendor"), st.form("reject", enter_to_submit=False):
-        reviewer = st.text_input("Reviewer name").strip()
+    with (st.expander("Reject this vendor"),
+          st.form(form_key(case, "reject"), enter_to_submit=False)):
+        category = st.selectbox("Type", REJECT_REASONS, index=None)
         why = st.text_input("Reason (internal)").strip()
         saved = st.form_submit_button("Reject")
     if not saved:
         return
-    error = reviewer_error(case, reviewer) if reviewer and why else "Fill in both fields."
+    error = action_error(case, CHECKER, FINANCE) or note_error(why)
+    if not error and not category:
+        error = "Choose a type."
     if error:
         st.error(error)
         return
-    db.add_event(case["id"], reviewer, "Rejected", why)
-    db.set_decision(case["id"], REJECTED, why, case["results"], case["resolutions"])
+    case["versions"][-1]["rejection"] = {"category": category, "by": user()}
+    db.save_case(case, REJECTED, why)
+    db.add_event(case["id"], user(), f"Rejected: {category}", why)
+    st.rerun()
+
+
+def resubmit(case, form, files):
+    """Save a new version with changed details or documents, and run every check again."""
+    error = action_error(case, REQUESTER) or form_error(form)
+    if not error and form == case["form"] and not files:
+        error = "Nothing has changed. Correct a detail or add a new document first."
+    if error:
+        st.error(error)
+        return
+    with st.spinner("Reading the new documents"):
+        docs = {**case["docs"], **read_documents(files, gemini_key())}
+    results = all_checks(form, docs, case["versions"][0].get("demo"), case)
+    status, reason = overall_status(results)
+    db.add_version(case, user(), form, docs, results, status, reason, files)
     st.rerun()
 
 
 def resubmit_form(case):
-    key = f"{case['id']}_{len(case['versions'])}"
-    with st.expander("Resubmit with corrections"), st.form(f"resubmit_{key}", enter_to_submit=False):
-        st.write("Change what was wrong. Documents you don't replace are kept.")
-        by = st.text_input("Submitted by", key=f"by_{key}").strip()
-        columns = st.columns(2)
-        form, files = {}, {}
-        for i, (field, label) in enumerate(FORM_FIELDS.items()):
-            form[field] = columns[i % 2].text_input(label, case["form"][field],
-                                                    key=f"{field}_{key}").strip()
-        for i, (slot, (label, _, _)) in enumerate(DOCUMENTS.items()):
-            files[slot] = columns[i % 2].file_uploader(f"New {label}", type="pdf",
-                                                       key=f"new_{slot}_{key}")
-        saved = st.form_submit_button("Resubmit")
-    if not saved:
-        return
-    form = clean_form(form)
-    error = form_error(by, form)
-    if error:
-        st.error(error)
-        return
-    if db.get_case(case["id"])["status"] in FINAL:
-        st.error("This case is already closed. Refresh the page.")
-        return
-    with st.spinner("Reading the new documents"):
-        new = {slot: f.getvalue() for slot, f in files.items() if f}
-        docs = {**case["docs"], **read_documents(new, gemini_key())}
-    results = all_checks(form, docs)
-    status, reason = overall_status(results)
-    db.add_version(case, by, form, docs, results, status, reason)
-    st.rerun()
+    key = form_key(case, "resubmit")
+    demo_letter = (case["versions"][0].get("demo") and any(
+        r[0].startswith("5.") and not r[1] for r in case["results"]))
+    with st.expander("Resubmit with corrections", expanded=bool(demo_letter)):
+        if demo_letter:
+            st.write("Demo shortcut: send the vendor's corrected bank letter.")
+            if st.button("Use the corrected letter", key=f"letter_{key}"):
+                resubmit(case, case["form"], {"bank": bank_letter(case["form"], 5)})
+        with st.form(key, enter_to_submit=False):
+            st.write("Change what was wrong. Documents you don't replace are kept.")
+            columns = st.columns(2)
+            form, files = {}, {}
+            for i, (field, label) in enumerate(FORM_FIELDS.items()):
+                form[field] = columns[i % 2].text_input(label, case["form"][field],
+                                                        key=f"{field}_{key}").strip()
+            for i, (slot, (label, _, _)) in enumerate(DOCUMENTS.items()):
+                files[slot] = columns[i % 2].file_uploader(f"New {label}", type="pdf",
+                                                           key=f"new_{slot}_{key}")
+            saved = st.form_submit_button("Resubmit")
+    if saved:
+        resubmit(case, clean_form(form), {s: f.getvalue() for s, f in files.items() if f})
+
+
+def show_documents(case):
+    with st.expander("Original documents"):
+        files = {f["id"]: f for f in db.list_files(case["id"])[::-1]}
+        if not files:
+            st.write("The files for this case were not stored.")
+            return
+        chosen = st.selectbox("Document", list(files), key=f"file_{case['id']}", format_func=lambda i:
+                              f"{DOCUMENTS[files[i]['slot']][0]}, version {files[i]['version']}")
+        if st.toggle("Show document", key=f"show_{case['id']}"):
+            slot, version = files[chosen]["slot"], files[chosen]["version"]
+            data = db.get_file(chosen)
+            left, right = st.columns([3, 2])
+            with left:
+                ui.pages(data)
+            with right:
+                ui.extracted({slot: case["versions"][version - 1]["docs"][slot]})
+                st.download_button("Download PDF", data, f"{case_name(case['id'])}_{slot}.pdf",
+                                   "application/pdf", key=f"get_{chosen}")
+
+
+def role_hints(case, items):
+    """Say who can act next, with a one-click demo sign-in."""
+    if not items:
+        needed, task = FINANCE, "record the callback"
+    elif any(r[2] == REVIEWER for r in items):
+        needed, task = CHECKER, "review the flagged items"
+    else:
+        needed, task = REQUESTER, "resubmit the vendor's corrections"
+    name = next(n for n, role in USERS.items() if role == needed)
+    if user() != name:
+        st.button(f"Sign in as {name} ({needed}) to {task}", key=form_key(case, "switch"),
+                  icon=":material/switch_account:", on_click=sign_in, args=(name,))
 
 
 def show_history(case):
@@ -312,13 +468,26 @@ def show_history(case):
             ui.comparison(v["form"], v["docs"])
 
 
-def reset_form():
-    with st.expander("Reset demo data"):
-        sure = st.checkbox("Delete every case")
-        if st.button("Reset", disabled=not sure):
-            db.reset()
-            st.session_state.pop("open_case", None)
-            st.rerun()
+def fresh_demo():
+    st.session_state.demo_run = uuid.uuid4().hex
+
+
+def delete_all_form():
+    """Only for the app's owner. Needs RESET_PIN in the app's secrets."""
+    try:
+        pin = str(st.secrets["RESET_PIN"])
+    except (KeyError, FileNotFoundError):
+        st.caption("Deleting cases is off. To allow it, set RESET_PIN in the app's secrets.")
+        return
+    with st.form("delete_all", clear_on_submit=True, enter_to_submit=False):
+        typed = st.text_input("Owner PIN", type="password")
+        if st.form_submit_button("Delete every case"):
+            if typed != pin:
+                st.error("Wrong PIN.")
+            else:
+                db.reset()
+                st.session_state.pop("open_case", None)
+                st.success("Every case was deleted.")
 
 
 def cases_page():
@@ -333,6 +502,9 @@ def cases_page():
     ui.action_items(case["results"], case["resolutions"], closed=case["status"] in FINAL)
     if case["status"] not in FINAL:
         items = open_items(case["results"], case["resolutions"])
+        role_hints(case, items)
+        if any(case["docs"][s].get("needs_person") for s in DOCUMENTS):
+            typed_documents_form(case)
         if not items:
             callback_form(case)
         for_reviewer = [r for r in items if r[2] == REVIEWER]
@@ -341,7 +513,8 @@ def cases_page():
         resubmit_form(case)
         reject_form(case)
     show_case(case["form"], case["docs"], case["results"], case["resolutions"])
-    show_message(case["id"], case["legal_name"], case["status"], case["results"])
+    show_documents(case)
+    show_message(case["id"], case["form"], case["status"], case["results"], case["resolutions"])
     show_history(case)
 
 
@@ -381,7 +554,6 @@ def dashboard_page():
     if failed:
         st.subheader("What stopped vendors on first submission", anchor=False)
         ui.table(["Check", "Cases"], failed.most_common())
-    reset_form()
 
 
 PAGES = {"New vendor": (new_vendor_page, ":material/note_add:"),
@@ -391,16 +563,22 @@ PAGES = {"New vendor": (new_vendor_page, ":material/note_add:"),
 st.set_page_config(page_title="VendorFlow", page_icon="🗂️", layout="wide")
 ui.html(ui.CSS)
 page = st.session_state.setdefault("page", "New vendor")
+st.session_state.setdefault("demo_run", uuid.uuid4().hex)
 with st.sidebar:
     ui.html('<div class="vf-brand"><span>VF</span>VendorFlow</div>')
     for name, (_, icon) in PAGES.items():
         st.button(name, key=f"nav_{name}", icon=icon, width="stretch", on_click=go_to, args=(name,),
                   type="primary" if name == page else "tertiary")
     st.divider()
+    st.selectbox("Signed in as (demo sign-in)", list(USERS), key="user",
+                 format_func=lambda n: f"{n}, {USERS[n]}")
     if not db.is_permanent():
         st.warning("Temporary storage: cases are lost when the app restarts.")
     with st.expander("Demo tools"):
+        st.button("Start a fresh demo", on_click=fresh_demo, width="stretch",
+                  help="Demo vendors start again. Nothing is deleted.")
         st.toggle("Simulate AI outage", key="outage")
+        delete_all_form()
     st.caption("AI extraction is on" if gemini_key() else
                "AI extraction is off. Unfamiliar layouts go to a reviewer.")
 st.title(page, anchor=False)

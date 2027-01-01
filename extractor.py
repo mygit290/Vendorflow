@@ -6,6 +6,7 @@
 """
 import base64
 import json
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -125,6 +126,13 @@ def read_text(pdf_bytes):
         return None
 
 
+def is_printed(value, text):
+    """Is the whole value in the text? Spaces and punctuation between characters are allowed."""
+    letters = [re.escape(c) for c in clean_id(value)]
+    return bool(letters) and bool(re.search(
+        r"(?<![A-Z0-9])" + r"[^A-Z0-9]*".join(letters) + r"(?![A-Z0-9])", text.upper()))
+
+
 def _label_reader(slot, text):
     """Backup without AI. Only understands documents laid out as label, then value."""
     fields = LABEL_READERS[slot](text)
@@ -163,15 +171,14 @@ def read_document(slot, pdf_bytes, key):
         value = raw.get(k)
         value = str(value).strip() if value is not None else ""
         fields[k] = (clean_id(value) if k in IDENTIFIERS else value) or None
-    printed = clean_id(text)
     fields["read_by"] = f"AI ({model})"
     if failures:
         fields["ai_problem"] = "; ".join(failures)
-    if len(printed) < 20:
+    if len(clean_id(text)) < 20:
         fields["is_scan"] = True
     else:
         fields["not_found_in_pdf"] = [k for k in KEEP[slot]
-                                      if fields[k] and clean_id(fields[k]) not in printed]
+                                      if fields[k] and not is_printed(fields[k], text)]
     return fields
 
 

@@ -6,6 +6,7 @@ INDIA = timezone(timedelta(hours=5, minutes=30))
 VENDOR = "Pending: vendor"
 REVIEWER = "Pending: reviewer"
 REJECTED = "Rejected"
+TOTAL_CHECKS = 23  # what a fully read submission runs
 
 STATES = {
     "01": "Jammu and Kashmir", "02": "Himachal Pradesh", "03": "Punjab", "04": "Chandigarh",
@@ -19,6 +20,16 @@ STATES = {
     "33": "Tamil Nadu", "34": "Puducherry", "35": "Andaman and Nicobar Islands",
     "36": "Telangana", "37": "Andhra Pradesh", "38": "Ladakh",
 }
+
+
+OLD_STATE_NAMES = {"ORISSA": "Odisha", "PONDICHERRY": "Puducherry", "UTTARANCHAL": "Uttarakhand"}
+
+
+def state_matches(code, printed):
+    printed = printed.replace("&", " and ")
+    for old, new in OLD_STATE_NAMES.items():
+        printed = re.sub(old, new, printed, flags=re.I)
+    return code in STATES and clean_id(STATES[code]) in clean_id(printed)
 
 
 def value_after(text, label):
@@ -83,16 +94,20 @@ def clean_id(value):
 
 def normalise_name(name):
     name = re.sub(r"[^a-z0-9 ]", " ", name.lower().replace("&", " and "))
-    name = re.sub(r"\bpvt\b", "private", name)
+    name = re.sub(r"^m s ", "", name.strip())
+    name = re.sub(r"\bpvt\b|\bp(?= +(ltd|limited)\b)", "private", name)
     name = re.sub(r"\bltd\b", "limited", name)
+    name = re.sub(r"\bco\b", "company", name)
     return " ".join(name.split())
 
 
 def parse_date(value):
     """Read a printed date. Numeric dates are day first, as in India."""
-    value = re.sub(r"(?<=\d)(st|nd|rd|th)\b", "", value or "", flags=re.I).strip()
-    for style in ("%d %B %Y", "%d %b %Y", "%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y",
-                  "%B %d, %Y", "%Y-%m-%d"):
+    value = re.sub(r"(?<=\d)(st|nd|rd|th)\b", "", value or "", flags=re.I)
+    value = re.sub(r"^\s*(date|dated)\b\s*:?", "", value, flags=re.I)
+    value = " ".join(re.sub(r"[-/.,]", " ", value).split())
+    for style in ("%d %B %Y", "%d %b %Y", "%d %m %Y", "%Y %m %d", "%B %d %Y", "%b %d %Y",
+                  "%d %b %y", "%d %B %y", "%d %m %y"):
         try:
             return datetime.strptime(value, style).date()
         except ValueError:
@@ -191,12 +206,18 @@ def run_checks(form, docs, today=None):
     # Rule 5: bank letter is recent
     if good["bank"].get("letter_date"):
         written = parse_date(good["bank"]["letter_date"])
+        printed = good["bank"]["letter_date"]
         age = (today - written).days if written else None
-        add("5. Bank letter date", age is not None and 0 <= age <= BANK_LETTER_MAX_DAYS,
+        if not written:
+            problem = f"We couldn't read the date '{printed}' on the bank letter"
+        elif age < 0:
+            problem = f"The bank letter is dated {printed}, which is in the future"
+        else:
+            problem = (f"The bank letter is dated {printed}. Please send one from the last "
+                       f"{BANK_LETTER_MAX_DAYS} days")
+        add("5. Bank letter date", bool(written) and 0 <= age <= BANK_LETTER_MAX_DAYS,
             VENDOR if written else REVIEWER,
-            f"Dated {good['bank']['letter_date']}, within {BANK_LETTER_MAX_DAYS} days",
-            f"The bank letter is dated {good['bank']['letter_date']}. Please send one from the last "
-            f"{BANK_LETTER_MAX_DAYS} days")
+            f"Dated {printed}, within {BANK_LETTER_MAX_DAYS} days", problem)
 
     # Rule 6: form against documents
     for key, slot in (("pan", "pan"), ("gstin", "gst"), ("account_number", "bank"), ("ifsc", "bank")):
@@ -214,7 +235,7 @@ def run_checks(form, docs, today=None):
     if gstin_valid and good["gst"].get("state"):
         state = good["gst"]["state"]
         expected = STATES.get(gstin[:2], "an unknown state")
-        add("7. GSTIN state", clean_id(expected) in clean_id(state), REVIEWER,
+        add("7. GSTIN state", state_matches(gstin[:2], state), REVIEWER,
             f"State code {gstin[:2]} matches {state}",
             f"State code {gstin[:2]} means {expected}, but the certificate says {state}")
 
@@ -222,7 +243,7 @@ def run_checks(form, docs, today=None):
     if form.get("legal_name"):
         target = normalise_name(form["legal_name"])
         different = [f"{DOCUMENTS[s][0]} says '{d['legal_name']}'" for s, d in good.items()
-                     if d.get("legal_name") and normalise_name(d["legal_name"]) != target]
+                     if d.get("legal_name") and (not target or normalise_name(d["legal_name"]) != target)]
         add("8. Legal name match", not different, REVIEWER,
             "The legal name matches on every document that was read",
             f"Form says '{form['legal_name']}', but " + "; ".join(different))
@@ -234,7 +255,8 @@ def run_checks(form, docs, today=None):
             f"{cin} is not a valid CIN")
         incorporated = parse_date(good["inc"].get("incorporation_date"))
         if cin_valid and good["inc"].get("incorporation_date"):
-            add("16. Incorporation year", bool(incorporated) and int(cin[8:12]) == incorporated.year,
+            add("16. Incorporation year", bool(incorporated) and incorporated <= today
+                and int(cin[8:12]) == incorporated.year,
                 REVIEWER, f"The CIN year {cin[8:12]} matches the certificate",
                 f"The CIN says {cin[8:12]}, but the certificate is dated "
                 f"{good['inc']['incorporation_date']}")
@@ -250,37 +272,121 @@ EXISTING_VENDORS = [
 ]
 
 
-def check_duplicates(form, approved):
-    """Rules 9 to 11. approved is a list of vendors shaped like EXISTING_VENDORS."""
+def check_duplicates(form, approved, rejected=(), open_cases=(), failed_callbacks=()):
+    """Rules 9 to 12, 14 and 15: this vendor against other vendors and its own past callbacks.
+
+    approved, rejected and open_cases are lists shaped like EXISTING_VENDORS. Rejected ones also
+    have a category and why. failed_callbacks lists the bank details that failed a phone check.
+    """
     pan, gstin, account = form.get("pan"), form.get("gstin"), form.get("account_number")
+
+    def same_account(v):  # some systems drop leading zeros
+        return bool(account) and v["account_number"].lstrip("0") == account.lstrip("0")
 
     def names(vendors):
         return ", ".join(f"{v['legal_name']} ({v['ref']})" for v in vendors)
 
     # The same company may use one account for several branches, so PAN must differ.
-    shared = [v for v in approved if account and v["account_number"] == account and v["pan"] != pan]
+    shared = [v for v in approved if same_account(v) and v["pan"] != pan]
     same_gstin = [v for v in approved if gstin and v["gstin"] == gstin]
     same_pan = [v for v in approved if pan and v["pan"] == pan and v["gstin"] != gstin]
 
-    duplicate = f"This GSTIN already belongs to {names(same_gstin)}."
-    if any(v["account_number"] != account for v in same_gstin):
-        duplicate += (" The bank account is different from the one on record. "
-                      "Alert Finance: this may be an attempt to redirect payments.")
+    # Rule 10: only an exact duplicate is rejected without a person.
+    exact = [v for v in same_gstin if v["pan"] == pan and same_account(v)]
+    other_bank = [v for v in same_gstin if v["pan"] == pan and not same_account(v)]
+    if exact:
+        owner, problem = REJECTED, f"This vendor is already approved: {names(exact)}"
+    elif other_bank:
+        owner, problem = REVIEWER, (
+            f"URGENT: {names(other_bank)} is already approved with a different bank account. "
+            "This may be an attempt to redirect payments")
+    else:
+        owner, problem = REVIEWER, (f"This GSTIN belongs to {names(same_gstin)}. "
+                                    "Check for a typing mistake")
+
+    # Rule 12: a rejected vendor trying again. Rejected duplicates are not a warning sign.
+    past = [v for v in rejected if v["category"] != "Duplicate" and (
+        same_account(v) or (pan and v["pan"] == pan) or (gstin and v["gstin"] == gstin))]
+    urgent = any(v["category"] == "Fraud concern" or same_account(v) for v in past)
+    past_text = "; ".join(f"{v['ref']}, {v['category']}: {v['why']}" for v in past)
+
+    # Rule 14: bank details that already failed a phone check.
+    tried = {(f["account_number"].lstrip("0"), f["ifsc"]) for f in failed_callbacks}
+    repeated = ((account or "").lstrip("0"), form.get("ifsc")) in tried
+    callback_text = BLOCKED_CALLBACK if repeated else (
+        "URGENT: the bank details changed after a failed callback. Find out why")
+
+    open_shared = [v for v in open_cases if same_account(v) and v["pan"] != pan]
     return [
         ("9. Shared bank account", not shared, REVIEWER,
          f"URGENT: this account already belongs to {names(shared)}" if shared
          else "No other approved vendor uses this account"),
-        ("10. Duplicate vendor", not same_gstin, REJECTED,
-         duplicate if same_gstin else "This GSTIN is not registered yet"),
+        ("10. Duplicate vendor", not same_gstin, owner,
+         problem if same_gstin else "This GSTIN is not registered yet"),
         ("11. Same PAN, new GSTIN", not same_pan, REVIEWER,
          f"Possible branch of {names(same_pan)}" if same_pan
          else "No other approved vendor has this PAN"),
+        ("12. Previous rejection", not past, REVIEWER,
+         f"{'URGENT: m' if urgent else 'M'}atches a rejected case. {past_text}" if past
+         else "No rejected case has these details"),
+        ("14. Earlier callback", not tried, REVIEWER,
+         callback_text if tried else "No failed callback on this case"),
+        ("15. Other open cases", not open_shared, REVIEWER,
+         f"URGENT: another open case uses this account: {names(open_shared)}" if open_shared
+         else "No other open case uses this account"),
     ]
 
 
+BLOCKED_CALLBACK = ("URGENT: these bank details already failed a callback. Get corrected details "
+                    "or reject the vendor")
+
+
+def rule_number(rule):
+    return int(rule.split(".")[0])
+
+
+def can_accept(result):
+    """Can a reviewer accept this item with a note? Some problems must be fixed, not explained."""
+    return rule_number(result[0]) not in (6, 10, 13) and result[3] != BLOCKED_CALLBACK
+
+
+def vendor_wording(result):
+    """What to ask the vendor for, or None if the item is internal. Never mentions suspicion."""
+    rule, number = result[0], rule_number(result[0])
+    if number == 6:
+        field = rule.split(". ", 1)[1].split(":")[0]
+        field = "account number" if field == "Account number" else field
+        document = {"PAN": "PAN card", "GSTIN": "GST certificate"}.get(field, "bank letter")
+        return (f"The {field} on your form doesn't match your {document}. Please confirm the "
+                "correct one and send a matching document")
+    if number == 10 and not result[3].startswith("URGENT"):
+        return "Please check the GSTIN on your form and send a matching GST certificate"
+    return {
+        3: "Please send clear, original PDFs instead of scans or photos",
+        5: "Please send a bank letter with a clearly printed date",
+        7: "Your GSTIN doesn't match your PAN or state. Please check them and send matching documents",
+        8: "The legal name isn't the same on your form and documents. Please correct the form or "
+           "send matching documents",
+        16: "The CIN and date on your incorporation certificate don't agree. Please send a correct copy",
+    }.get(number)
+
+
 def open_items(results, resolutions):
-    """Failed checks that a reviewer has not resolved."""
-    return [r for r in results if not r[1] and r[0] not in resolutions]
+    """Failed checks that are not accepted. Items passed to the vendor are owned by the vendor."""
+    items = []
+    for r in results:
+        decision = resolutions.get(r[0])
+        if r[1] or (decision and not decision.get("ask_vendor")):
+            continue
+        items.append([r[0], False, VENDOR, vendor_wording(r)] if decision else r)
+    return items
+
+
+def count_checks(results):
+    """Such as '22 of 23 checks passed', plus any that could not run."""
+    text = f"{sum(bool(r[1]) for r in results)} of {TOTAL_CHECKS} checks passed"
+    skipped = TOTAL_CHECKS - len(results)
+    return f"{text}, {skipped} could not run" if skipped > 0 else text
 
 
 def overall_status(results, resolutions=None, callback_confirmed=False):
@@ -294,16 +400,19 @@ def overall_status(results, resolutions=None, callback_confirmed=False):
         return REVIEWER, urgent[0] if urgent else "A reviewer needs to resolve the items below."
     if VENDOR in failed:
         return VENDOR, "The vendor needs to correct the items below."
+    if len(results) < TOTAL_CHECKS:  # never approve on checks that did not run
+        return REVIEWER, "Some checks could not run. Resubmit the case to run them all."
     if not callback_confirmed:
         return REVIEWER, "All checks passed or resolved. Waiting for the bank callback."
     return "Approved", "All checks passed or resolved, and the bank callback is confirmed."
 
 
-def vendor_message(case_ref, legal_name, status, results):
+def vendor_message(case_ref, form, status, results, resolutions):
     """Draft a message to the vendor. Internal findings are never included."""
-    lines = [f"Subject: Your vendor application {case_ref}", "",
-             f"Hello {legal_name or 'there'},", ""]
-    fixes = [r[3] for r in results if not r[1] and r[2] == VENDOR]
+    lines = [f"To: {form.get('email') or 'no email given'}",
+             f"Subject: Your vendor application {case_ref}", "",
+             f"Hello {form.get('legal_name') or 'there'},", ""]
+    fixes = [r[3] for r in open_items(results, resolutions) if r[2] == VENDOR]
     if status == "Approved":
         lines.append("Your application is approved. No further action is needed.")
     elif status == REJECTED:
@@ -316,5 +425,5 @@ def vendor_message(case_ref, legal_name, status, results):
         lines += ["", "We will check your application again once we receive these."]
     else:
         lines.append("Thank you for your application. We are reviewing it and will contact you "
-                     "if we need anything else. You don't need to do anything now.")
+                     "if we need anything else.")
     return "\n".join(lines + ["", "Regards,", "Procurement team"])
