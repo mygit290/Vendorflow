@@ -7,3 +7,9 @@ textColor = "#1B2A41"
 borderColor = "#D5D9E3"
 baseRadius = "4px"
 font = "Anek Latin:https://fonts.googleapis.com/css2?family=Anek+Latin:wght@400;500;600;700&display=swap, sans-serif"
+
+[client]
+toolbarMode = "minimal"
+
+[server]
+maxUploadSize = 10
