@@ -18,6 +18,7 @@ from checks import DOCUMENTS, LABEL_READERS
 URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]  # the second is used if the first fails
 TIMEOUT_SECONDS = 40
+QUOTA_WAITS = [15, 30]  # seconds to wait when the free limit is reached
 
 DOCUMENT_TYPES = ["Permanent Account Number (PAN)", "GST Registration Certificate",
                   "Certificate of Incorporation", "Bank letter or cancelled cheque",
@@ -101,6 +102,17 @@ def ask_gemini(key, pdf_bytes):
     raise AIError("; ".join(failures))
 
 
+def ask_gemini_patiently(key, pdf_bytes):
+    """Like ask_gemini, but waits and tries again if the free limit was reached."""
+    for wait in [*QUOTA_WAITS, None]:
+        try:
+            return ask_gemini(key, pdf_bytes)
+        except AIError as e:
+            if wait is None or "error 429" not in str(e):
+                raise
+            time.sleep(wait)
+
+
 def _letters(value):
     return re.sub(r"[^A-Z0-9]", "", value.upper())
 
@@ -134,7 +146,9 @@ def read_document(slot, pdf_bytes, key):
     try:
         if not key:
             raise AIError("not switched on")
-        raw, model, failures = ask_gemini(key, pdf_bytes)
+        # Waiting is only worth it if the backup reader can't handle this layout.
+        ask = ask_gemini if _label_reader(slot, text) else ask_gemini_patiently
+        raw, model, failures = ask(key, pdf_bytes)
     except AIError as e:
         backup = _label_reader(slot, text)
         if backup:
