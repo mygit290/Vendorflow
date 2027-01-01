@@ -12,4 +12,4 @@ font = "Anek Latin:https://fonts.googleapis.com/css2?family=Anek+Latin:wght@400;
 toolbarMode = "minimal"
 
 [server]
-maxUploadSize = 10
+maxUploadSize = 5
