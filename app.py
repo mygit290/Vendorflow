@@ -28,16 +28,6 @@ def gemini_key():
         return None
 
 
-def extract_all(data):
-    """Read the PDFs, showing each one as it finishes."""
-    def on_done(label, fields, seconds):
-        st.write(f"{label}: {fields['read_by']}, {seconds:.1f}s")
-        if fields.get("ai_problem"):
-            st.caption(f"AI problem: {fields['ai_problem']}")
-
-    return read_documents(data, gemini_key(), on_done)
-
-
 def clean_form(form):
     return {k: v.upper() if k in ("pan", "gstin", "ifsc") else v for k, v in form.items()}
 
@@ -64,7 +54,6 @@ def local_time(iso):
 
 
 def show_case(form, docs, results, resolutions):
-    ui.action_items(results, resolutions)
     st.markdown("#### Form compared with documents")
     ui.comparison(form, docs)
     with st.expander("All checks"):
@@ -88,30 +77,48 @@ def fill_sample():
         st.session_state[key] = value
 
 
+def go_to(page):
+    st.session_state.page = page
+
+
 def open_case(case_id):
-    st.session_state.page, st.session_state.open_case = "Cases", case_id
+    st.session_state.open_case = case_id
+    go_to("Cases")
 
 
 def process(submitted_by, form, files):
     """Run one submission from PDFs to saved case, showing each stage."""
     form = clean_form(form)
-    with st.status(f"Checking {form['legal_name'] or 'vendor'}", expanded=True) as run:
-        st.write("**1. Reading documents**")
-        docs = extract_all(files)
-        st.write("**2. Comparing the form, documents and existing vendors**")
-        results = all_checks(form, docs)
-        st.write(f"{sum(r[1] for r in results)} of {len(results)} checks passed")
-        st.write("**3. Deciding the status**")
-        status, reason = overall_status(results)
-        st.write(status)
-        st.write("**4. Saving the case**")
-        case_id = db.create_case(submitted_by, form, docs, results, status, reason)
-        st.write(f"Saved as {case_name(case_id)}")
-        run.update(label=f"{case_name(case_id)} checked", state="complete", expanded=True)
+    names = ["Read documents", "Compare", "Decide status", "Save case"]
+    lines = [[], [], [], []]
+    place = st.empty()
+
+    def show(running):
+        ui.stages(place, [(name, "done" if i < running else "running" if i == running else "waiting",
+                           lines[i]) for i, name in enumerate(names)])
+
+    def on_done(label, fields, seconds):
+        reader = fields["read_by"].split(" (")[0]
+        lines[0].append(f"{label}: {reader}, {seconds:.1f}s")
+        show(0)
+
+    show(0)
+    docs = read_documents(files, gemini_key(), on_done)
+    show(1)
+    results = all_checks(form, docs)
+    lines[1].append(f"{sum(r[1] for r in results)} of {len(results)} checks passed")
+    show(2)
+    status, reason = overall_status(results)
+    lines[2].append(status)
+    show(3)
+    case_id = db.create_case(submitted_by, form, docs, results, status, reason)
+    lines[3].append(f"Saved as {case_name(case_id)}")
+    show(4)
 
     st.subheader(f"{case_name(case_id)}: {form['legal_name'] or 'Unnamed vendor'}")
     ui.status(status, reason)
     st.button("Open case", on_click=open_case, args=(case_id,), type="primary")
+    ui.action_items(results, {})
     show_case(form, docs, results, {})
     show_message(case_id, form["legal_name"], status, results)
 
@@ -191,10 +198,11 @@ def callback_form(case):
              f"**{case['legal_name']}**. Use a number you found independently, "
              "never one from this submission.")
     with st.form("callback"):
-        reviewer = st.text_input("Reviewer name").strip()
-        source = st.text_input("Where did you get the phone number?").strip()
+        left, right = st.columns(2)
+        reviewer = left.text_input("Reviewer name").strip()
+        source = right.text_input("Where did you get the phone number?").strip()
         outcome = st.radio("Outcome", ["Details confirmed", "Could not reach", "Details do not match"],
-                           index=None)
+                           index=None, horizontal=True)
         saved = st.form_submit_button("Record callback", type="primary")
     if not saved:
         return
@@ -262,7 +270,8 @@ def resubmit_form(case):
         return
     form = clean_form(form)
     with st.spinner("Reading the new documents"):
-        docs = {**case["docs"], **extract_all({s: f.getvalue() for s, f in files.items() if f})}
+        new = {slot: f.getvalue() for slot, f in files.items() if f}
+        docs = {**case["docs"], **read_documents(new, gemini_key())}
     results = all_checks(form, docs)
     status, reason = overall_status(results)
     db.add_version(case, by, form, docs, results, status, reason)
@@ -297,18 +306,18 @@ def cases_page():
     case = by_id[st.selectbox("Case", list(by_id), key="open_case",
                               format_func=lambda i: f"{case_name(i)}: {by_id[i]['legal_name']}")]
     ui.status(case["status"], case["reason"])
+    ui.action_items(case["results"], case["resolutions"])
     if case["status"] not in FINAL:
         items = open_items(case["results"], case["resolutions"])
         if not items:
             callback_form(case)
-    show_case(case["form"], case["docs"], case["results"], case["resolutions"])
-    show_message(case["id"], case["legal_name"], case["status"], case["results"])
-    if case["status"] not in FINAL:
         for_reviewer = [r for r in items if r[2] == REVIEWER]
         if for_reviewer:
             resolve_form(case, for_reviewer)
         resubmit_form(case)
         reject_form(case)
+    show_case(case["form"], case["docs"], case["results"], case["resolutions"])
+    show_message(case["id"], case["legal_name"], case["status"], case["results"])
     show_history(case)
 
 
@@ -326,26 +335,36 @@ def dashboard_page():
                       help="Share of vendors whose first submission needed no corrections")
 
     st.subheader("All cases")
-    st.dataframe([{"Case": case_name(c["id"]), "Vendor": c["legal_name"], "Status": c["status"],
-                   "Submitted": local_time(c["created_at"]), "Version": len(c["versions"]),
-                   "Reason": c["reason"]} for c in cases], hide_index=True)
+    ui.table(["Case", "Vendor", "Status", "Submitted", "Version", "Reason"],
+             [(case_name(c["id"]), c["legal_name"], c["status"], local_time(c["created_at"]),
+               len(c["versions"]), c["reason"]) for c in cases], status_column="Status")
 
     failed = Counter(r[0].split(". ", 1)[1] for results in first for r in results if not r[1])
     if failed:
         st.subheader("What stopped vendors on first submission")
-        st.dataframe([{"Check": name, "Cases": n} for name, n in failed.most_common()],
-                     hide_index=True)
+        ui.table(["Check", "Cases"], failed.most_common())
     reset_form()
 
 
+PAGES = {"New vendor": (new_vendor_page, ":material/note_add:"),
+         "Cases": (cases_page, ":material/folder_open:"),
+         "Dashboard": (dashboard_page, ":material/monitoring:")}
+
 st.set_page_config(page_title="VendorFlow", page_icon="🗂️", layout="wide")
 ui.html(ui.CSS)
-st.title("VendorFlow")
-st.write("Checks a new vendor's form against its documents, then tells you who needs to act.")
-page = st.sidebar.radio("Page", ["New vendor", "Cases", "Dashboard"], key="page")
-if not db.is_permanent():
-    st.sidebar.warning("Temporary storage: cases are lost when the app restarts.")
-st.sidebar.toggle("Simulate AI outage", key="outage")
-st.sidebar.caption("AI extraction is on" if gemini_key() else
-                   "AI extraction is off. The backup reader only knows the sample layout.")
-{"New vendor": new_vendor_page, "Cases": cases_page, "Dashboard": dashboard_page}[page]()
+page = st.session_state.setdefault("page", "New vendor")
+with st.sidebar:
+    st.title("VendorFlow")
+    for name, (_, icon) in PAGES.items():
+        st.button(name, key=f"nav_{name}", icon=icon, width="stretch", on_click=go_to, args=(name,),
+                  type="primary" if name == page else "secondary")
+    st.divider()
+    if not db.is_permanent():
+        st.warning("Temporary storage: cases are lost when the app restarts.")
+    st.toggle("Simulate AI outage", key="outage")
+    st.caption("AI extraction is on" if gemini_key() else
+               "AI extraction is off. The backup reader only knows the sample layout.")
+st.title(page)
+if page == "New vendor":
+    st.write("Checks a new vendor's form against its documents, then tells you who needs to act.")
+PAGES[page][0]()
