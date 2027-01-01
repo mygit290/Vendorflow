@@ -27,23 +27,6 @@ The approach here: **AI reads, rules decide, people approve.**
 
 Each browser session starts a fresh demo run. To submit your own fictional vendor, use the **Enter a vendor** tab.
 
-## How it works
-
-```mermaid
-flowchart TD
-    A[Form and four PDFs] --> B[AI reads each document]
-    B --> C[23 checks compare the form, documents and other vendors]
-    C --> D{Most severe open item}
-    D -->|Exact duplicate| R[Rejected]
-    D -->|Needs a person| E[Pending: reviewer]
-    D -->|Needs a fix| F[Pending: vendor]
-    D -->|Nothing open| G[Bank callback by Finance]
-    E -->|Item decided| D
-    E -->|Rejected by a person| R
-    F -->|Resubmitted| B
-    G -->|Details confirmed| H[Approved]
-    G -->|Details do not match| E
-```
 
 Each submission has a form (legal name, PAN, GSTIN, account number, IFSC and email) and four PDFs: PAN card, GST certificate, incorporation certificate and bank letter.
 
